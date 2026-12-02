@@ -20,6 +20,7 @@ CREATE TABLE campus_user (
   user_id INT AUTO_INCREMENT PRIMARY KEY,
   full_name VARCHAR(100) NOT NULL,
   email VARCHAR(120) NOT NULL UNIQUE,
+  password_hash VARCHAR(255) NOT NULL,
   role_id INT NOT NULL,
   dept_id INT NOT NULL,
   FOREIGN KEY (role_id) REFERENCES role(role_id),
@@ -127,11 +128,13 @@ INSERT INTO role (role_name) VALUES
 INSERT INTO department (dept_name) VALUES
 ('Computer Science'), ('Electronics'), ('Mechanical'), ('Civil'), ('Management'), ('Design');
 
-INSERT INTO campus_user (full_name,email,role_id,dept_id) VALUES
-('Vaibhav','vaibhav.student@example.com',1,1),
-('Demo Coordinator','coordinator@example.com',3,1),
-('Aarav Sharma','aarav@example.com',2,2),
-('Meera Verma','meera@example.com',1,3);
+INSERT INTO campus_user (full_name,email,password_hash,role_id,dept_id) VALUES
+('Vaibhav','vaibhav.student@example.com','$2a$10$SryH8YMbhJmmGAGm6tzZ1eaaYE6vXGYUWXL5YG7czesyQClE3Qdzq',1,1),
+('Faculty Demo','faculty@example.com','$2a$10$SryH8YMbhJmmGAGm6tzZ1eaaYE6vXGYUWXL5YG7czesyQClE3Qdzq',2,1),
+('Demo Coordinator','coordinator@example.com','$2a$10$SryH8YMbhJmmGAGm6tzZ1eaaYE6vXGYUWXL5YG7czesyQClE3Qdzq',3,1),
+('Demo Department Admin','admin@example.com','$2a$10$SryH8YMbhJmmGAGm6tzZ1eaaYE6vXGYUWXL5YG7czesyQClE3Qdzq',4,1),
+('Maintenance Staff','maintenance@example.com','$2a$10$SryH8YMbhJmmGAGm6tzZ1eaaYE6vXGYUWXL5YG7czesyQClE3Qdzq',5,1),
+('Management User','management@example.com','$2a$10$SryH8YMbhJmmGAGm6tzZ1eaaYE6vXGYUWXL5YG7czesyQClE3Qdzq',6,1);
 
 INSERT INTO location (location_name,dept_id) VALUES
 ('CSE Computer Lab 1',1), ('CSE Computer Lab 2',1),
