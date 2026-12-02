@@ -1,67 +1,78 @@
-# Smart Campus – Role-Based Full-Stack Project
+# Smart Campus – MongoDB Role-Based Booking System
 
-A simple Smart Campus Resource & Lab Booking website built with:
-- Frontend: React + Vite
-- Backend: Node.js + Express
-- Database: MySQL
+A campus resource and lab booking app built with React, Express, and MongoDB Atlas. The website backend uses MongoDB only; it no longer connects to MySQL.
+
+The previous MySQL database is not imported or deleted by this change. The MongoDB seed creates a separate demo dataset; the old database remains available independently if you still need it.
 
 ## Features
-- Dashboard with quick counts
-- Sign in with a role-specific account
-- Request and cancel your own bookings
-- Review department bookings according to role
-- Manage department resources and maintenance
-- Read institution-wide analytics as Management
 
-The API authenticates every application request and checks the signed-in user's role and department before returning data or performing actions. The frontend hides actions a role cannot use, but API checks are the actual access control.
+- Role-specific sign-in and server-enforced permissions
+- Browse campus rooms, labs, and equipment
+- Submit, review, and cancel bookings
+- Check booking overlaps before requests are accepted
+- Manage department resources and maintenance tickets
+- Read institution-wide booking analytics as Management
+- Audit important booking, resource, and maintenance actions
 
-## Role permissions
+## Roles
 
 | Role | Permissions |
 |---|---|
-| Student | Browse resources, request bookings, view and cancel own bookings |
+| Student | Browse resources; request, view, and cancel own bookings |
 | Faculty | Student booking actions plus review pending bookings in their department |
-| Coordinator | Review department bookings, manage department resources and maintenance |
-| Department Admin | Manage department bookings, resources and maintenance |
-| Maintenance Staff | View department resources and create/update maintenance tickets |
-| Management | Read-only institution-wide booking analytics |
+| Coordinator | Review department bookings; manage department resources and maintenance |
+| Department Admin | Manage department bookings, resources, and maintenance |
+| Maintenance Staff | View department resources and manage maintenance tickets |
+| Management | Read-only institution-wide analytics |
 
-Department-scoped roles cannot manage another department's records. Users cannot approve their own booking.
+API permissions are enforced on the server. Hiding a menu item in the frontend is not used as the security boundary.
 
-## 1. Requirements
-Install:
-- Node.js (LTS)
-- MySQL Server / MySQL Workbench
+## MongoDB document model
+
+The backend creates collections, validators, and indexes at startup:
+
+- `users`: login identity, hashed password, role, and department snapshot
+- `resources`: resource plus embedded type, location, and department details
+- `bookings`: booking plus embedded requester/resource snapshots and approval or cancellation details
+- `maintenance`: ticket plus embedded resource, department, and reporter details
+- `departments`, `locations`, `resource_types`: campus directory data
+- `audit_logs`: important changes and the actor who made them
+
+Related details needed by booking and maintenance pages are embedded to avoid rebuilding SQL-style joins. Booking writes run in MongoDB transactions and update a resource booking counter to serialize competing requests for that resource and prevent overlapping reservations. Use MongoDB Atlas or another replica-set deployment; standalone MongoDB does not support these transactions.
+
+The backend reuses one `MongoClient` and keeps the driver's default connection-pool settings, which are appropriate for this low-traffic demo. If usage grows, check Atlas connection metrics and observed concurrency before changing pool options.
+
+## Requirements
+
+- Node.js LTS
+- MongoDB Atlas cluster (or another replica set)
 - VS Code
 
-## 2. Create the database
-For a **new/empty demo database**:
-1. Open MySQL Workbench.
-2. Open `database/schema.sql` and run the complete script.
-3. It creates the `smart_campus` database, tables and sample records.
+## Configure MongoDB Atlas
 
-For the existing project database, run `database/migrate_role_auth.sql` **once** instead. It preserves current bookings and adds password hashes and demo accounts. Do not rerun `schema.sql` on data you want to keep; it drops and recreates the tables.
+1. Create a MongoDB Atlas cluster and a database user.
+2. Allow your development IP address in Atlas Network Access.
+3. Copy the application connection string from Atlas. **Do not paste it into source code or commit it.**
+4. In `backend`, copy `.env.example` to `.env` and set `MONGODB_URI` to that connection string. Keep `MONGODB_DB=smart_campus` and replace `JWT_SECRET` with a random value of at least 32 characters.
 
-## 3. Start the backend
-Open a terminal:
+Example shell commands from the project root:
 
 ```bash
 cd backend
+cp .env.example .env
 npm install
-```
-
-Copy `.env.example` to `.env`, enter your MySQL username/password, and replace `JWT_SECRET` with a random value at least 32 characters long.
-
-```bash
+npm run seed
 npm run dev
 ```
 
-Backend runs at: http://localhost:5000
+`npm run seed` creates the demo departments, locations, resources, six role accounts, sample bookings, and one maintenance ticket. It is safe to rerun: demo users and bookings are not duplicated.
 
-Test: http://localhost:5000/api/health
+Backend: http://localhost:5000  
+Health check: http://localhost:5000/api/health
 
-## 4. Start the frontend
-Open a second terminal:
+## Start the frontend
+
+In another terminal, from the project root:
 
 ```bash
 cd frontend
@@ -69,46 +80,11 @@ npm install
 npm run dev
 ```
 
-Open the local URL shown by Vite (usually http://localhost:5173).
+Open the Vite URL, usually http://localhost:5173.
 
-## 5. Folder structure
+## Demo accounts
 
-```text
-Smart-Campus-Website/
-├── frontend/
-│   ├── src/
-│   │   ├── App.jsx
-│   │   ├── main.jsx
-│   │   └── style.css
-│   └── package.json
-├── backend/
-│   ├── server.js
-│   ├── db.js
-│   ├── package.json
-│   └── .env.example
-└── database/
-    └── schema.sql
-```
-
-## API routes
-- `GET /api/health` – backend status
-- `POST /api/auth/login` – sign in and receive a token
-- `GET /api/auth/me` – current authenticated account
-- `GET /api/dashboard` – dashboard counts
-- `GET /api/resources` – list resources visible to the signed-in role
-- `POST /api/resources` – add a department resource (Coordinator / Department Admin)
-- `PATCH /api/resources/:id/status` – update resource availability (Coordinator / Department Admin)
-- `GET /api/bookings` – list bookings visible to the signed-in role
-- `POST /api/bookings` – create a booking (Student / Faculty)
-- `PATCH /api/bookings/:id/status` – approve or reject a department booking (Faculty / Coordinator / Department Admin)
-- `PATCH /api/bookings/:id/cancel` – cancel your own booking
-- `GET, POST /api/maintenance` – view/create department maintenance tickets
-- `PATCH /api/maintenance/:id/status` – update a maintenance ticket
-- `GET /api/reports` – institution-wide analytics (Management only)
-
-## Local demo accounts
-
-All seeded accounts use the password `Campus@123`:
+All seeded accounts use `Campus@123`:
 
 | Role | Email |
 |---|---|
@@ -119,4 +95,20 @@ All seeded accounts use the password `Campus@123`:
 | Maintenance Staff | `maintenance@example.com` |
 | Management | `management@example.com` |
 
-These are shared local-demo credentials. Change them and configure production-grade secrets and HTTPS before deployment; this project is intended for local coursework, not public production use.
+These are shared coursework credentials for local demos. Do not deploy them publicly; replace demo credentials and use production-grade secrets and HTTPS before deployment.
+
+## API routes
+
+- `POST /api/auth/login` – sign in and receive a token
+- `GET /api/auth/me` – current authenticated account
+- `GET /api/dashboard` – role-scoped dashboard counts
+- `GET /api/resources` – list resources allowed for the current role
+- `POST /api/resources` – add a department resource (Coordinator / Department Admin)
+- `PATCH /api/resources/:id/status` – update resource availability
+- `GET /api/bookings` – list bookings allowed for the current role
+- `POST /api/bookings` – request a booking (Student / Faculty)
+- `PATCH /api/bookings/:id/status` – approve or reject a department booking
+- `PATCH /api/bookings/:id/cancel` – cancel your own booking
+- `GET, POST /api/maintenance` – view or create maintenance tickets
+- `PATCH /api/maintenance/:id/status` – update a maintenance ticket
+- `GET /api/reports` – institution-wide analytics (Management only)

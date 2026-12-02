@@ -1,11 +1,10 @@
+import "dotenv/config";
 import express from "express";
 import cors from "cors";
-import dotenv from "dotenv";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
-import db from "./db.js";
-
-dotenv.config();
+import { ObjectId } from "mongodb";
+import { closeDatabase, connectToDatabase, getDb, getMongoClient } from "./db.js";
 
 const JWT_SECRET = process.env.JWT_SECRET;
 if (!JWT_SECRET || JWT_SECRET.length < 32 || JWT_SECRET.startsWith("replace-")) {
@@ -20,26 +19,79 @@ const asyncRoute = handler => (req, res, next) =>
   Promise.resolve(handler(req, res, next)).catch(next);
 
 const httpError = (status, message) => Object.assign(new Error(message), { status });
+const reviewerRoles = ["Faculty", "Coordinator", "Department Admin"];
+const maintenanceRoles = ["Maintenance Staff", "Coordinator", "Department Admin"];
+const resourceManagerRoles = ["Coordinator", "Department Admin"];
+const validDate = value => {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const date = new Date(`${value}T00:00:00Z`);
+  return !Number.isNaN(date.valueOf()) && date.toISOString().slice(0, 10) === value;
+};
 
 function requireRole(...roles) {
   return (req, res, next) => {
-    if (!roles.includes(req.user.role_name)) {
+    if (!roles.includes(req.user.role)) {
       return res.status(403).json({ message: "Your role is not permitted to perform this action." });
     }
     next();
   };
 }
 
-const operationalRoles = ["Coordinator", "Department Admin"];
-const canReviewBookings = ["Faculty", ...operationalRoles];
-const canManageMaintenance = ["Maintenance Staff", ...operationalRoles];
-const canManageResources = operationalRoles;
+function parseId(id) {
+  return ObjectId.isValid(id) ? new ObjectId(id) : null;
+}
+
+function publicUser(user) {
+  return {
+    user_id: user._id.toString(),
+    full_name: user.full_name,
+    email: user.email,
+    dept_id: user.department.deptId,
+    role_name: user.role
+  };
+}
+
+function bookingForApi(booking) {
+  return {
+    booking_id: booking._id.toString(),
+    user_id: booking.requester.userId.toString(),
+    requester_name: booking.requester.full_name,
+    booking_date: booking.booking_date,
+    start_time: booking.start_time,
+    end_time: booking.end_time,
+    purpose: booking.purpose,
+    status: booking.status,
+    resource_name: booking.resource.resource_name,
+    location_name: booking.resource.location.location_name
+  };
+}
+
+function createAudit(user, action, entityType, entityId) {
+  return {
+    entity_type: entityType,
+    entity_id: entityId,
+    action,
+    actor: { userId: user._id, full_name: user.full_name, role: user.role },
+    changed_at: new Date()
+  };
+}
+
+async function inTransaction(action) {
+  const session = getMongoClient().startSession();
+  try {
+    let result;
+    await session.withTransaction(async () => {
+      result = await action(session);
+    });
+    return result;
+  } finally {
+    await session.endSession();
+  }
+}
 
 const authenticate = asyncRoute(async (req, res, next) => {
   const [scheme, token] = (req.headers.authorization || "").split(" ");
-  if (scheme !== "Bearer" || !token) {
-    throw httpError(401, "Please sign in to continue.");
-  }
+  if (scheme !== "Bearer" || !token) throw httpError(401, "Please sign in to continue.");
 
   let tokenData;
   try {
@@ -47,18 +99,12 @@ const authenticate = asyncRoute(async (req, res, next) => {
   } catch {
     throw httpError(401, "Your session has expired. Please sign in again.");
   }
+  const userId = parseId(tokenData.sub);
+  if (!userId) throw httpError(401, "Your session is invalid. Please sign in again.");
 
-  const [users] = await db.query(
-    `SELECT u.user_id, u.full_name, u.email, u.dept_id, r.role_name
-     FROM campus_user u
-     JOIN role r ON r.role_id = u.role_id
-     WHERE u.user_id = ?`,
-    [tokenData.sub]
-  );
-  if (!users.length) {
-    throw httpError(401, "Account not found. Please sign in again.");
-  }
-  req.user = users[0];
+  const user = await getDb().collection("users").findOne({ _id: userId });
+  if (!user) throw httpError(401, "Account not found. Please sign in again.");
+  req.user = user;
   next();
 });
 
@@ -69,453 +115,477 @@ app.get("/api/health", (req, res) => {
 app.post("/api/auth/login", asyncRoute(async (req, res) => {
   const email = String(req.body.email || "").trim().toLowerCase();
   const password = String(req.body.password || "");
-  const [users] = await db.query(
-    `SELECT u.user_id, u.full_name, u.email, u.password_hash, u.dept_id, r.role_name
-     FROM campus_user u
-     JOIN role r ON r.role_id = u.role_id
-     WHERE LOWER(u.email) = ?`,
-    [email]
-  );
-  if (!users.length || !(await bcrypt.compare(password, users[0].password_hash))) {
+  const user = await getDb().collection("users").findOne({ email });
+  if (!user || !(await bcrypt.compare(password, user.password_hash))) {
     throw httpError(401, "Email or password is incorrect.");
   }
 
-  const user = users[0];
-  const token = jwt.sign({ sub: user.user_id }, JWT_SECRET, { expiresIn: "8h" });
-  res.json({
-    token,
-    user: {
-      user_id: user.user_id,
-      full_name: user.full_name,
-      email: user.email,
-      dept_id: user.dept_id,
-      role_name: user.role_name
-    }
-  });
+  const token = jwt.sign({ sub: user._id.toString() }, JWT_SECRET, { expiresIn: "8h" });
+  res.json({ token, user: publicUser(user) });
 }));
 
 app.use("/api", authenticate);
 
 app.get("/api/auth/me", (req, res) => {
-  res.json({ user: req.user });
+  res.json({ user: publicUser(req.user) });
 });
 
 app.get("/api/dashboard", asyncRoute(async (req, res) => {
-  const user = req.user;
-  const [[resourceCount]] = await db.query("SELECT COUNT(*) AS total FROM resource");
+  const db = getDb();
+  const role = req.user.role;
+  let resourceQuery = {};
+  if (["Coordinator", "Department Admin", "Maintenance Staff"].includes(role)) {
+    resourceQuery = { "department.deptId": req.user.department.deptId };
+  }
+  const resources = await db.collection("resources").countDocuments(resourceQuery);
   let pending = 0;
   let approved = 0;
   let users = 0;
 
-  if (user.role_name === "Management") {
-    const [[pendingCount]] = await db.query("SELECT COUNT(*) AS total FROM booking WHERE status = 'Pending'");
-    const [[approvedCount]] = await db.query("SELECT COUNT(*) AS total FROM booking WHERE status = 'Approved'");
-    const [[userCount]] = await db.query("SELECT COUNT(*) AS total FROM campus_user");
-    pending = pendingCount.total;
-    approved = approvedCount.total;
-    users = userCount.total;
-  } else if (user.role_name === "Maintenance Staff") {
-    const [[ticketCount]] = await db.query(
-      `SELECT COUNT(*) AS total FROM maintenance m
-       JOIN resource r ON r.resource_id = m.resource_id
-       JOIN location l ON l.location_id = r.location_id
-       WHERE l.dept_id = ? AND m.status <> 'Resolved'`,
-      [user.dept_id]
-    );
-    pending = ticketCount.total;
-  } else if (operationalRoles.includes(user.role_name)) {
-    const [[counts]] = await db.query(
-      `SELECT
-         SUM(b.status = 'Pending') AS pending,
-         SUM(b.status = 'Approved') AS approved
-       FROM booking b
-       JOIN booking_item bi ON bi.booking_id = b.booking_id
-       JOIN resource r ON r.resource_id = bi.resource_id
-       JOIN location l ON l.location_id = r.location_id
-       WHERE l.dept_id = ?`,
-      [user.dept_id]
-    );
-    pending = counts.pending || 0;
-    approved = counts.approved || 0;
+  if (role === "Management") {
+    const [pendingCount, approvedCount, userCount] = await Promise.all([
+      db.collection("bookings").countDocuments({ status: "Pending" }),
+      db.collection("bookings").countDocuments({ status: "Approved" }),
+      db.collection("users").countDocuments({})
+    ]);
+    pending = pendingCount;
+    approved = approvedCount;
+    users = userCount;
+  } else if (role === "Maintenance Staff") {
+    pending = await db.collection("maintenance").countDocuments({
+      "department.deptId": req.user.department.deptId,
+      status: { $ne: "Resolved" }
+    });
   } else {
-    const [[counts]] = await db.query(
-      `SELECT
-         SUM(status = 'Pending') AS pending,
-         SUM(status = 'Approved') AS approved
-       FROM booking WHERE user_id = ?`,
-      [user.user_id]
-    );
-    pending = counts.pending || 0;
-    approved = counts.approved || 0;
+    const bookingScope = reviewerRoles.includes(role)
+      ? { "resource.department.deptId": req.user.department.deptId }
+      : { "requester.userId": req.user._id };
+    const [pendingCount, approvedCount] = await Promise.all([
+      db.collection("bookings").countDocuments({ ...bookingScope, status: "Pending" }),
+      db.collection("bookings").countDocuments({ ...bookingScope, status: "Approved" })
+    ]);
+    pending = pendingCount;
+    approved = approvedCount;
   }
 
-  res.json({ resources: resourceCount.total, pending, approved, users });
+  res.json({ resources, pending, approved, users });
 }));
 
 app.get("/api/resources", requireRole(
   "Student", "Faculty", "Coordinator", "Department Admin", "Maintenance Staff"
 ), asyncRoute(async (req, res) => {
-  const params = [];
-  let departmentFilter = "";
-  if (["Coordinator", "Department Admin", "Maintenance Staff"].includes(req.user.role_name)) {
-    departmentFilter = "WHERE l.dept_id = ?";
-    params.push(req.user.dept_id);
-  }
-  const [rows] = await db.query(
-    `SELECT r.resource_id, r.resource_name, r.status, r.type_id,
-            rt.type_name, r.location_id, l.location_name
-     FROM resource r
-     JOIN resource_type rt ON r.type_id = rt.type_id
-     JOIN location l ON r.location_id = l.location_id
-     ${departmentFilter}
-     ORDER BY r.resource_id`,
-    params
-  );
-  res.json(rows);
+  const query = ["Coordinator", "Department Admin", "Maintenance Staff"].includes(req.user.role)
+    ? { "department.deptId": req.user.department.deptId }
+    : {};
+  const resources = await getDb().collection("resources")
+    .find(query)
+    .sort({ resource_name: 1 })
+    .toArray();
+  res.json(resources.map(resource => ({
+    resource_id: resource._id.toString(),
+    resource_name: resource.resource_name,
+    status: resource.status,
+    type_id: resource.type.typeId.toString(),
+    type_name: resource.type.type_name,
+    location_id: resource.location.locationId.toString(),
+    location_name: resource.location.location_name
+  })));
 }));
 
-app.get("/api/resource-options", requireRole(...canManageResources), asyncRoute(async (req, res) => {
-  const [types] = await db.query("SELECT type_id, type_name FROM resource_type ORDER BY type_name");
-  const [locations] = await db.query(
-    "SELECT location_id, location_name FROM location WHERE dept_id = ? ORDER BY location_name",
-    [req.user.dept_id]
-  );
-  res.json({ types, locations });
+app.get("/api/resource-options", requireRole(...resourceManagerRoles), asyncRoute(async (req, res) => {
+  const db = getDb();
+  const [types, locations] = await Promise.all([
+    db.collection("resource_types").find({}).sort({ type_name: 1 }).toArray(),
+    db.collection("locations").find({ departmentId: req.user.department.deptId }).sort({ location_name: 1 }).toArray()
+  ]);
+  res.json({
+    types: types.map(type => ({ type_id: type._id.toString(), type_name: type.type_name })),
+    locations: locations.map(location => ({ location_id: location._id.toString(), location_name: location.location_name }))
+  });
 }));
 
-app.post("/api/resources", requireRole(...canManageResources), asyncRoute(async (req, res) => {
+app.post("/api/resources", requireRole(...resourceManagerRoles), asyncRoute(async (req, res) => {
   const resourceName = String(req.body.resource_name || "").trim();
-  const typeId = Number(req.body.type_id);
-  const locationId = Number(req.body.location_id);
+  const typeId = parseId(req.body.type_id);
+  const locationId = parseId(req.body.location_id);
   if (!resourceName || !typeId || !locationId) {
     throw httpError(400, "Resource name, type, and location are required.");
   }
 
-  const [locations] = await db.query(
-    "SELECT location_id FROM location WHERE location_id = ? AND dept_id = ?",
-    [locationId, req.user.dept_id]
-  );
-  if (!locations.length) throw httpError(403, "You can only add resources to your department.");
+  const db = getDb();
+  const [type, location] = await Promise.all([
+    db.collection("resource_types").findOne({ _id: typeId }),
+    db.collection("locations").findOne({
+      _id: locationId,
+      departmentId: req.user.department.deptId
+    })
+  ]);
+  if (!type) throw httpError(400, "Choose a valid resource type.");
+  if (!location) throw httpError(403, "You can only add resources to your department.");
 
-  const [result] = await db.query(
-    "INSERT INTO resource (resource_name, type_id, location_id, status) VALUES (?, ?, ?, 'Available')",
-    [resourceName, typeId, locationId]
+  const resource = {
+    resource_code: `RES-${new ObjectId().toString().slice(-8).toUpperCase()}`,
+    resource_name: resourceName,
+    type: { typeId: type._id, type_name: type.type_name },
+    location: {
+      locationId: location._id,
+      location_name: location.location_name,
+      building: location.building,
+      floor: location.floor
+    },
+    department: location.department,
+    status: "Available",
+    bookingVersion: 0,
+    created_at: new Date()
+  };
+  const result = await db.collection("resources").insertOne(resource);
+  await db.collection("audit_logs").insertOne(
+    createAudit(req.user, `Added resource ${resource.resource_code}`, "resource", result.insertedId)
   );
-  await db.query(
-    "INSERT INTO audit_log (changed_by, action_description) VALUES (?, ?)",
-    [req.user.user_id, `Added resource #${result.insertId}`]
-  );
-  res.status(201).json({ message: "Resource added.", resource_id: result.insertId });
+  res.status(201).json({ message: "Resource added.", resource_id: result.insertedId.toString() });
 }));
 
-app.patch("/api/resources/:id/status", requireRole(...canManageResources), asyncRoute(async (req, res) => {
+app.patch("/api/resources/:id/status", requireRole(...resourceManagerRoles), asyncRoute(async (req, res) => {
+  const resourceId = parseId(req.params.id);
   const { status } = req.body;
+  if (!resourceId) throw httpError(400, "Invalid resource id.");
   if (!["Available", "Unavailable"].includes(status)) {
     throw httpError(400, "Resource status must be Available or Unavailable.");
   }
-  const [resources] = await db.query(
-    `SELECT r.resource_id FROM resource r
-     JOIN location l ON l.location_id = r.location_id
-     WHERE r.resource_id = ? AND l.dept_id = ?`,
-    [req.params.id, req.user.dept_id]
-  );
-  if (!resources.length) throw httpError(404, "Department resource not found.");
-  if (status === "Available") {
-    const [[activeTickets]] = await db.query(
-      "SELECT COUNT(*) AS total FROM maintenance WHERE resource_id = ? AND status <> 'Resolved'",
-      [req.params.id]
+
+  await inTransaction(async session => {
+    const db = getDb();
+    const resource = await db.collection("resources").findOne({
+      _id: resourceId,
+      "department.deptId": req.user.department.deptId
+    }, { session });
+    if (!resource) throw httpError(404, "Department resource not found.");
+    await db.collection("resources").updateOne(
+      { _id: resourceId },
+      { $inc: { bookingVersion: 1 } },
+      { session }
     );
-    if (activeTickets.total > 0) throw httpError(409, "Resolve all maintenance tickets before making this resource available.");
-  }
-  await db.query("UPDATE resource SET status = ? WHERE resource_id = ?", [status, req.params.id]);
-  await db.query(
-    "INSERT INTO audit_log (changed_by, action_description) VALUES (?, ?)",
-    [req.user.user_id, `Changed resource #${req.params.id} status to ${status}`]
-  );
+    if (status === "Available") {
+      const activeTickets = await db.collection("maintenance").countDocuments({
+        resourceId,
+        status: { $ne: "Resolved" }
+      }, { session });
+      if (activeTickets > 0) {
+        throw httpError(409, "Resolve all maintenance tickets before making this resource available.");
+      }
+    }
+    await db.collection("resources").updateOne(
+      { _id: resourceId },
+      { $set: { status, updated_at: new Date() } },
+      { session }
+    );
+    await db.collection("audit_logs").insertOne(
+      createAudit(req.user, `Changed resource status to ${status}`, "resource", resourceId),
+      { session }
+    );
+  });
   res.json({ message: "Resource status updated." });
 }));
 
 app.get("/api/bookings", requireRole(
   "Student", "Faculty", "Coordinator", "Department Admin"
 ), asyncRoute(async (req, res) => {
-  const user = req.user;
   let filter;
-  let params;
-  if (user.role_name === "Student") {
-    filter = "WHERE b.user_id = ?";
-    params = [user.user_id];
-  } else if (user.role_name === "Faculty") {
-    filter = "WHERE b.user_id = ? OR (l.dept_id = ? AND b.status = 'Pending')";
-    params = [user.user_id, user.dept_id];
+  if (req.user.role === "Student") {
+    filter = { "requester.userId": req.user._id };
+  } else if (req.user.role === "Faculty") {
+    filter = {
+      $or: [
+        { "requester.userId": req.user._id },
+        { "resource.department.deptId": req.user.department.deptId, status: "Pending" }
+      ]
+    };
   } else {
-    filter = "WHERE l.dept_id = ?";
-    params = [user.dept_id];
+    filter = { "resource.department.deptId": req.user.department.deptId };
   }
-  const [rows] = await db.query(
-    `SELECT b.booking_id, b.user_id, u.full_name AS requester_name,
-            b.booking_date, b.start_time, b.end_time, b.purpose, b.status,
-            r.resource_name, l.location_name
-     FROM booking b
-     JOIN campus_user u ON u.user_id = b.user_id
-     JOIN booking_item bi ON bi.booking_id = b.booking_id
-     JOIN resource r ON r.resource_id = bi.resource_id
-     JOIN location l ON l.location_id = r.location_id
-     ${filter}
-     ORDER BY b.booking_id DESC`,
-    params
-  );
-  res.json(rows);
+  const bookings = await getDb().collection("bookings")
+    .find(filter)
+    .sort({ created_at: -1 })
+    .toArray();
+  res.json(bookings.map(bookingForApi));
 }));
 
 app.post("/api/bookings", requireRole("Student", "Faculty"), asyncRoute(async (req, res) => {
-  const { resource_id, booking_date, start_time, end_time, purpose } = req.body;
-  if (!resource_id || !booking_date || !start_time || !end_time || !String(purpose || "").trim()) {
+  const { resource_id: resourceString, booking_date, start_time, end_time } = req.body;
+  const purpose = String(req.body.purpose || "").trim();
+  const resourceId = parseId(resourceString);
+  if (!resourceId || !booking_date || !start_time || !end_time || !purpose) {
     throw httpError(400, "Please fill all booking details.");
   }
-  if (start_time >= end_time) {
-    throw httpError(400, "End time must be later than start time.");
+  if (!validDate(booking_date)) {
+    throw httpError(400, "Enter a valid booking date.");
+  }
+  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(start_time) ||
+      !/^([01]\d|2[0-3]):[0-5]\d$/.test(end_time) ||
+      start_time >= end_time) {
+    throw httpError(400, "Enter valid times; the end time must be later than the start time.");
   }
 
-  const connection = await db.getConnection();
-  try {
-    await connection.beginTransaction();
-    const [resourceRows] = await connection.query(
-      "SELECT status FROM resource WHERE resource_id = ? FOR UPDATE",
-      [resource_id]
-    );
-    if (!resourceRows.length || resourceRows[0].status !== "Available") {
-      throw httpError(400, "This resource is not available.");
-    }
+  const db = getDb();
+  const bookingId = new ObjectId();
+  const bookingCode = `BK-${new ObjectId().toString().slice(-10).toUpperCase()}`;
+  await inTransaction(async session => {
+    const resource = await db.collection("resources").findOne({ _id: resourceId }, { session });
+    if (!resource) throw httpError(404, "Resource not found.");
+    if (resource.status !== "Available") throw httpError(400, "This resource is not available.");
 
-    const [conflicts] = await connection.query(
-      `SELECT b.booking_id
-       FROM booking b
-       JOIN booking_item bi ON bi.booking_id = b.booking_id
-       WHERE bi.resource_id = ? AND b.booking_date = ?
-         AND b.status IN ('Pending', 'Approved')
-         AND b.start_time < ? AND b.end_time > ?`,
-      [resource_id, booking_date, end_time, start_time]
+    // Updating the resource document serializes concurrent booking transactions for this resource.
+    const lock = await db.collection("resources").updateOne(
+      { _id: resourceId, status: "Available" },
+      { $inc: { bookingVersion: 1 } },
+      { session }
     );
-    if (conflicts.length) {
-      throw httpError(409, "This time slot is already booked. Choose another time.");
-    }
+    if (!lock.matchedCount) throw httpError(409, "This resource is no longer available.");
 
-    const [bookingResult] = await connection.query(
-      `INSERT INTO booking (user_id, booking_date, start_time, end_time, purpose, status)
-       VALUES (?, ?, ?, ?, ?, 'Pending')`,
-      [req.user.user_id, booking_date, start_time, end_time, String(purpose).trim()]
+    const conflict = await db.collection("bookings").findOne({
+      "resource.resourceId": resourceId,
+      booking_date,
+      status: { $in: ["Pending", "Approved"] },
+      start_time: { $lt: end_time },
+      end_time: { $gt: start_time }
+    }, { session });
+    if (conflict) throw httpError(409, "This time slot is already booked. Choose another time.");
+
+    const department = resource.department;
+    await db.collection("bookings").insertOne({
+      _id: bookingId,
+      booking_code: bookingCode,
+      requester: {
+        userId: req.user._id,
+        full_name: req.user.full_name,
+        email: req.user.email,
+        role: req.user.role,
+        department: req.user.department
+      },
+      resource: {
+        resourceId: resource._id,
+        resource_code: resource.resource_code,
+        resource_name: resource.resource_name,
+        location: resource.location,
+        department
+      },
+      booking_date,
+      start_time,
+      end_time,
+      purpose,
+      status: "Pending",
+      created_at: new Date()
+    }, { session });
+    await db.collection("audit_logs").insertOne(
+      createAudit(req.user, `Created booking ${bookingCode}`, "booking", bookingId),
+      { session }
     );
-    await connection.query(
-      "INSERT INTO booking_item (booking_id, resource_id) VALUES (?, ?)",
-      [bookingResult.insertId, resource_id]
-    );
-    await connection.query(
-      "INSERT INTO audit_log (changed_by, action_description) VALUES (?, ?)",
-      [req.user.user_id, `Created booking request #${bookingResult.insertId}`]
-    );
-    await connection.commit();
-    res.status(201).json({ message: "Booking request created.", booking_id: bookingResult.insertId });
-  } catch (error) {
-    await connection.rollback();
-    throw error;
-  } finally {
-    connection.release();
-  }
+  });
+  res.status(201).json({ message: "Booking request created.", booking_id: bookingId.toString() });
 }));
 
-app.patch("/api/bookings/:id/status", requireRole(...canReviewBookings), asyncRoute(async (req, res) => {
+app.patch("/api/bookings/:id/status", requireRole(...reviewerRoles), asyncRoute(async (req, res) => {
+  const bookingId = parseId(req.params.id);
   const { status } = req.body;
+  if (!bookingId) throw httpError(400, "Invalid booking id.");
   if (!["Approved", "Rejected"].includes(status)) {
     throw httpError(400, "Status must be Approved or Rejected.");
   }
-  const connection = await db.getConnection();
-  try {
-    await connection.beginTransaction();
-    const [bookings] = await connection.query(
-      `SELECT b.booking_id, b.user_id, b.status, l.dept_id
-       FROM booking b
-       JOIN booking_item bi ON bi.booking_id = b.booking_id
-       JOIN resource r ON r.resource_id = bi.resource_id
-       JOIN location l ON l.location_id = r.location_id
-       WHERE b.booking_id = ? FOR UPDATE`,
-      [req.params.id]
-    );
-    const booking = bookings[0];
-    if (!booking || booking.dept_id !== req.user.dept_id) {
+
+  await inTransaction(async session => {
+    const db = getDb();
+    const booking = await db.collection("bookings").findOne({ _id: bookingId }, { session });
+    if (!booking || booking.resource.department.deptId !== req.user.department.deptId) {
       throw httpError(404, "Department booking not found.");
     }
+    if (booking.requester.userId.equals(req.user._id)) {
+      throw httpError(403, "You cannot review your own booking.");
+    }
     if (booking.status !== "Pending") throw httpError(409, "Only pending bookings can be reviewed.");
-    if (booking.user_id === req.user.user_id) throw httpError(403, "You cannot review your own booking.");
 
-    await connection.query(
-      "UPDATE booking SET status = ? WHERE booking_id = ?",
-      [status, booking.booking_id]
+    await db.collection("bookings").updateOne(
+      { _id: bookingId, status: "Pending" },
+      {
+        $set: {
+          status,
+          approval: {
+            approverId: req.user._id,
+            approverName: req.user.full_name,
+            decision: status,
+            decided_at: new Date()
+          },
+          updated_at: new Date()
+        }
+      },
+      { session }
     );
-    await connection.query(
-      "INSERT INTO approval (booking_id, approver_id, decision, remarks) VALUES (?, ?, ?, ?)",
-      [booking.booking_id, req.user.user_id, status, `${req.user.role_name} ${status.toLowerCase()} this request`]
+    await db.collection("audit_logs").insertOne(
+      createAudit(req.user, `${status} booking ${booking.booking_code}`, "booking", bookingId),
+      { session }
     );
-    await connection.query(
-      "INSERT INTO audit_log (changed_by, action_description) VALUES (?, ?)",
-      [req.user.user_id, `${status} booking #${booking.booking_id}`]
-    );
-    await connection.commit();
-    res.json({ message: `Booking ${status.toLowerCase()}.` });
-  } catch (error) {
-    await connection.rollback();
-    throw error;
-  } finally {
-    connection.release();
-  }
+  });
+  res.json({ message: `Booking ${status.toLowerCase()}.` });
 }));
 
 app.patch("/api/bookings/:id/cancel", requireRole("Student", "Faculty"), asyncRoute(async (req, res) => {
-  const connection = await db.getConnection();
-  try {
-    await connection.beginTransaction();
-    const [bookings] = await connection.query(
-      "SELECT booking_id, status FROM booking WHERE booking_id = ? AND user_id = ? FOR UPDATE",
-      [req.params.id, req.user.user_id]
-    );
-    const booking = bookings[0];
+  const bookingId = parseId(req.params.id);
+  if (!bookingId) throw httpError(400, "Invalid booking id.");
+  await inTransaction(async session => {
+    const db = getDb();
+    const booking = await db.collection("bookings").findOne({
+      _id: bookingId,
+      "requester.userId": req.user._id
+    }, { session });
     if (!booking) throw httpError(404, "Your booking was not found.");
     if (!["Pending", "Approved"].includes(booking.status)) {
       throw httpError(409, "Only pending or approved bookings can be cancelled.");
     }
-    await connection.query("UPDATE booking SET status = 'Cancelled' WHERE booking_id = ?", [booking.booking_id]);
-    await connection.query(
-      "INSERT INTO cancellation (booking_id, cancelled_by, reason) VALUES (?, ?, ?)",
-      [booking.booking_id, req.user.user_id, String(req.body.reason || "Cancelled by requester").slice(0, 255)]
+
+    await db.collection("bookings").updateOne(
+      { _id: bookingId, status: booking.status },
+      {
+        $set: {
+          status: "Cancelled",
+          cancellation: {
+            cancelledBy: req.user._id,
+            cancelledByName: req.user.full_name,
+            reason: String(req.body.reason || "Cancelled by requester").slice(0, 255),
+            cancelled_at: new Date()
+          },
+          updated_at: new Date()
+        }
+      },
+      { session }
     );
-    await connection.query(
-      "INSERT INTO audit_log (changed_by, action_description) VALUES (?, ?)",
-      [req.user.user_id, `Cancelled booking #${booking.booking_id}`]
+    await db.collection("audit_logs").insertOne(
+      createAudit(req.user, `Cancelled booking ${booking.booking_code}`, "booking", bookingId),
+      { session }
     );
-    await connection.commit();
-    res.json({ message: "Booking cancelled." });
-  } catch (error) {
-    await connection.rollback();
-    throw error;
-  } finally {
-    connection.release();
-  }
+  });
+  res.json({ message: "Booking cancelled." });
 }));
 
-app.get("/api/maintenance", requireRole(...canManageMaintenance), asyncRoute(async (req, res) => {
-  const [rows] = await db.query(
-    `SELECT m.maintenance_id, m.resource_id, r.resource_name, l.location_name,
-            m.issue_description, m.status, m.reported_at, u.full_name AS reported_by
-     FROM maintenance m
-     JOIN resource r ON r.resource_id = m.resource_id
-     JOIN location l ON l.location_id = r.location_id
-     JOIN campus_user u ON u.user_id = m.reported_by
-     WHERE l.dept_id = ?
-     ORDER BY m.reported_at DESC`,
-    [req.user.dept_id]
-  );
-  res.json(rows);
+app.get("/api/maintenance", requireRole(...maintenanceRoles), asyncRoute(async (req, res) => {
+  const tickets = await getDb().collection("maintenance")
+    .find({ "department.deptId": req.user.department.deptId })
+    .sort({ reported_at: -1 })
+    .toArray();
+  res.json(tickets.map(ticket => ({
+    maintenance_id: ticket._id.toString(),
+    resource_id: ticket.resourceId.toString(),
+    resource_name: ticket.resource_name,
+    location_name: ticket.location.location_name,
+    issue_description: ticket.issue_description,
+    status: ticket.status,
+    reported_at: ticket.reported_at,
+    reported_by: ticket.reported_by.full_name
+  })));
 }));
 
-app.post("/api/maintenance", requireRole(...canManageMaintenance), asyncRoute(async (req, res) => {
-  const resourceId = Number(req.body.resource_id);
+app.post("/api/maintenance", requireRole(...maintenanceRoles), asyncRoute(async (req, res) => {
+  const resourceId = parseId(req.body.resource_id);
   const issue = String(req.body.issue_description || "").trim();
   if (!resourceId || !issue) throw httpError(400, "Choose a resource and describe the issue.");
+  const db = getDb();
+  const ticketId = new ObjectId();
+  const ticketCode = `MNT-${new ObjectId().toString().slice(-10).toUpperCase()}`;
 
-  const connection = await db.getConnection();
-  try {
-    await connection.beginTransaction();
-    const [resources] = await connection.query(
-      `SELECT r.resource_id FROM resource r
-       JOIN location l ON l.location_id = r.location_id
-       WHERE r.resource_id = ? AND l.dept_id = ? FOR UPDATE`,
-      [resourceId, req.user.dept_id]
+  await inTransaction(async session => {
+    const resource = await db.collection("resources").findOne({
+      _id: resourceId,
+      "department.deptId": req.user.department.deptId
+    }, { session });
+    if (!resource) throw httpError(404, "Department resource not found.");
+
+    await db.collection("resources").updateOne(
+      { _id: resourceId },
+      { $set: { status: "Maintenance", updated_at: new Date() }, $inc: { bookingVersion: 1 } },
+      { session }
     );
-    if (!resources.length) throw httpError(404, "Department resource not found.");
-    const [result] = await connection.query(
-      `INSERT INTO maintenance (resource_id, reported_by, issue_description, status)
-       VALUES (?, ?, ?, 'Open')`,
-      [resourceId, req.user.user_id, issue]
+    await db.collection("maintenance").insertOne({
+      _id: ticketId,
+      ticket_code: ticketCode,
+      resourceId,
+      resource_name: resource.resource_name,
+      location: resource.location,
+      department: resource.department,
+      reported_by: { userId: req.user._id, full_name: req.user.full_name },
+      issue_description: issue,
+      status: "Open",
+      reported_at: new Date()
+    }, { session });
+    await db.collection("audit_logs").insertOne(
+      createAudit(req.user, `Created maintenance ticket ${ticketCode}`, "maintenance", ticketId),
+      { session }
     );
-    await connection.query("UPDATE resource SET status = 'Maintenance' WHERE resource_id = ?", [resourceId]);
-    await connection.query(
-      "INSERT INTO audit_log (changed_by, action_description) VALUES (?, ?)",
-      [req.user.user_id, `Created maintenance ticket #${result.insertId}`]
-    );
-    await connection.commit();
-    res.status(201).json({ message: "Maintenance ticket created.", maintenance_id: result.insertId });
-  } catch (error) {
-    await connection.rollback();
-    throw error;
-  } finally {
-    connection.release();
-  }
+  });
+  res.status(201).json({ message: "Maintenance ticket created.", maintenance_id: ticketId.toString() });
 }));
 
-app.patch("/api/maintenance/:id/status", requireRole(...canManageMaintenance), asyncRoute(async (req, res) => {
+app.patch("/api/maintenance/:id/status", requireRole(...maintenanceRoles), asyncRoute(async (req, res) => {
+  const ticketId = parseId(req.params.id);
   const { status } = req.body;
+  if (!ticketId) throw httpError(400, "Invalid maintenance ticket id.");
   if (!["Open", "In Progress", "Resolved"].includes(status)) {
     throw httpError(400, "Choose Open, In Progress, or Resolved.");
   }
-  const connection = await db.getConnection();
-  try {
-    await connection.beginTransaction();
-    const [tickets] = await connection.query(
-      `SELECT m.maintenance_id, m.resource_id
-       FROM maintenance m
-       JOIN resource r ON r.resource_id = m.resource_id
-       JOIN location l ON l.location_id = r.location_id
-       WHERE m.maintenance_id = ? AND l.dept_id = ? FOR UPDATE`,
-      [req.params.id, req.user.dept_id]
-    );
-    const ticket = tickets[0];
+  const db = getDb();
+
+  await inTransaction(async session => {
+    const ticket = await db.collection("maintenance").findOne({
+      _id: ticketId,
+      "department.deptId": req.user.department.deptId
+    }, { session });
     if (!ticket) throw httpError(404, "Department maintenance ticket not found.");
-    await connection.query("UPDATE maintenance SET status = ? WHERE maintenance_id = ?", [status, ticket.maintenance_id]);
-    if (status === "Resolved") {
-      const [[active]] = await connection.query(
-        "SELECT COUNT(*) AS total FROM maintenance WHERE resource_id = ? AND status <> 'Resolved'",
-        [ticket.resource_id]
-      );
-      if (active.total === 0) {
-        await connection.query("UPDATE resource SET status = 'Available' WHERE resource_id = ?", [ticket.resource_id]);
-      }
-    } else {
-      await connection.query("UPDATE resource SET status = 'Maintenance' WHERE resource_id = ?", [ticket.resource_id]);
-    }
-    await connection.query(
-      "INSERT INTO audit_log (changed_by, action_description) VALUES (?, ?)",
-      [req.user.user_id, `Updated maintenance ticket #${ticket.maintenance_id} to ${status}`]
+
+    await db.collection("maintenance").updateOne(
+      { _id: ticketId },
+      { $set: { status, updated_at: new Date() } },
+      { session }
     );
-    await connection.commit();
-    res.json({ message: "Maintenance status updated." });
-  } catch (error) {
-    await connection.rollback();
-    throw error;
-  } finally {
-    connection.release();
-  }
+    await db.collection("resources").updateOne(
+      { _id: ticket.resourceId },
+      { $inc: { bookingVersion: 1 } },
+      { session }
+    );
+    const activeTickets = await db.collection("maintenance").countDocuments({
+      resourceId: ticket.resourceId,
+      status: { $ne: "Resolved" }
+    }, { session });
+    await db.collection("resources").updateOne(
+      { _id: ticket.resourceId },
+      { $set: { status: activeTickets === 0 ? "Available" : "Maintenance", updated_at: new Date() } },
+      { session }
+    );
+    await db.collection("audit_logs").insertOne(
+      createAudit(req.user, `Updated maintenance ticket ${ticket.ticket_code} to ${status}`, "maintenance", ticketId),
+      { session }
+    );
+  });
+  res.json({ message: "Maintenance status updated." });
 }));
 
 app.get("/api/reports", requireRole("Management"), asyncRoute(async (req, res) => {
-  const [[totals]] = await db.query(
-    `SELECT COUNT(*) AS bookings,
-            SUM(status = 'Pending') AS pending,
-            SUM(status = 'Approved') AS approved,
-            SUM(status = 'Rejected') AS rejected,
-            SUM(status = 'Cancelled') AS cancelled
-     FROM booking`
-  );
-  const [departments] = await db.query(
-    `SELECT d.dept_name, COUNT(DISTINCT b.booking_id) AS bookings,
-            SUM(b.status = 'Approved') AS approved
-     FROM department d
-     LEFT JOIN location l ON l.dept_id = d.dept_id
-     LEFT JOIN resource r ON r.location_id = l.location_id
-     LEFT JOIN booking_item bi ON bi.resource_id = r.resource_id
-     LEFT JOIN booking b ON b.booking_id = bi.booking_id
-     GROUP BY d.dept_id, d.dept_name
-     ORDER BY d.dept_name`
-  );
-  res.json({ totals, departments });
+  const bookings = getDb().collection("bookings");
+  const [total, pending, approved, rejected, cancelled, departments] = await Promise.all([
+    bookings.countDocuments({}),
+    bookings.countDocuments({ status: "Pending" }),
+    bookings.countDocuments({ status: "Approved" }),
+    bookings.countDocuments({ status: "Rejected" }),
+    bookings.countDocuments({ status: "Cancelled" }),
+    bookings.aggregate([
+      {
+        $group: {
+          _id: "$resource.department.deptName",
+          bookings: { $sum: 1 },
+          approved: { $sum: { $cond: [{ $eq: ["$status", "Approved"] }, 1, 0] } }
+        }
+      },
+      { $sort: { _id: 1 } },
+      { $project: { _id: 0, dept_name: "$_id", bookings: 1, approved: 1 } }
+    ]).toArray()
+  ]);
+  res.json({ totals: { bookings: total, pending, approved, rejected, cancelled }, departments });
 }));
 
 app.use((req, res) => {
@@ -529,5 +599,20 @@ app.use((error, req, res, next) => {
   });
 });
 
-const PORT = process.env.PORT || 5000;
-app.listen(PORT, () => console.log(`Smart Campus backend running on http://localhost:${PORT}`));
+async function start() {
+  await connectToDatabase();
+  const port = process.env.PORT || 5000;
+  const server = app.listen(port, () => {
+    console.log(`Smart Campus MongoDB API running on http://localhost:${port}`);
+  });
+  for (const signal of ["SIGINT", "SIGTERM"]) {
+    process.on(signal, () => {
+      server.close(() => closeDatabase().finally(() => process.exit(0)));
+    });
+  }
+}
+
+start().catch(error => {
+  console.error("Could not start Smart Campus API:", error.message);
+  process.exitCode = 1;
+});
